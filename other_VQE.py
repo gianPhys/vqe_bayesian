@@ -1,7 +1,4 @@
-from itertools import count
-
 import numpy as np
-import matplotlib.pyplot as plt
 from scipy.linalg import expm
 from functools import wraps
 from scipy.optimize import minimize
@@ -12,32 +9,44 @@ from qiskit_ibm_runtime import EstimatorV2 as Estimator
 from qiskit_aer import AerSimulator
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit.visualization import circuit_drawer
+from qiskit_nature.second_q.circuit.library import UCCSD
 
-from object import GeneratedMatrix
+from object import Matrix
+from molecule import Builder
 
 
 @dataclass
 class PeruzzoVQE:
     hamiltonian: SparsePauliOp
+    initial_state: np.ndarray | QuantumCircuit
+    style: str = 'paper'
     shots: int = 4000
+    n_iteration: int = 100
     seed: int = 8040
+    additional_info: dict | None = None
 
 
     def __post_init__(self):
         self.backend = AerSimulator()
-        # Aer EstimatorV2는 from_backend로 backend를 물릴 수 있음
-        self.estimator = Estimator(
-            mode=self.backend
-        )
-        self.n_qubit = 2
-        self.ansatz = self.ansatz()
+        self.n_qubit = len(self.hamiltonian.paulis[0])  # 버그 3 수정: 하드코딩 제거
+        self.ansatz_circ = self.ansatz()
+
+        # 버그 1 수정: PassManager, ISA 회로, Estimator를 한 번만 생성
+        pm = generate_preset_pass_manager(backend=self.backend, optimization_level=0)
+        self.isa_ansatz = pm.run(self.ansatz_circ[0])
+        self.isa_observable = self.hamiltonian.apply_layout(self.isa_ansatz.layout)
+        self.estimator = Estimator(mode=self.backend)
+        self.estimator.options.default_shots = self.shots
+
         self.energy_values = []
         self.parameters = []
         self.iterated_parameters = []
         self.count = 0
         self.counts = []
+        self.num_generate = []
+        self.num_measure = []
 
-        self.ground_state = GeneratedMatrix(self.hamiltonian.to_matrix()).ground_state(quantum=True).to_array()
+        self.ground_state = Matrix(self.hamiltonian.to_matrix()).ground_state(quantum=True).to_array()
         self.fidelity = []
 
 
@@ -45,14 +54,16 @@ class PeruzzoVQE:
     def reset(func):
         @wraps(func)
         def wrapper(self, *args, **kwargs):
-            result = func(self, *args, **kwargs)
+            # 버그 2 수정: 실행 전에 리셋 (다음 rep을 위한 초기화 의도에 맞게)
             self.energy_values = []
             self.parameters = []
             self.iterated_parameters = []
             self.count = 0
             self.counts = []
             self.fidelity = []
-            return result
+            self.num_generate = []
+            self.num_measure = []
+            return func(self, *args, **kwargs)
         return wrapper
 
 
@@ -60,22 +71,47 @@ class PeruzzoVQE:
         '''
         Generate ansatz circuit suggested by the reference.
         '''
-        qc = QuantumCircuit(self.n_qubit)
-        params = ParameterVector('θ', length=8)
-        # Initial input: |00>
-        self.one_qubit_operation(qc, 0, (params[0], params[1]))
-        self.one_qubit_operation(qc, 1, (params[2], params[3]))
-        qc.cx(0, 1)
-        self.one_qubit_operation(qc, 0, (params[4], params[5]), reverse=True)
-        self.one_qubit_operation(qc, 1, (params[6], params[7]), reverse=True)
+        if self.style == 'paper':
+            qc = QuantumCircuit(self.n_qubit)
+            params = ParameterVector('θ', length=8)
+            # Initial input: From outer
+            self.one_qubit_operation(qc, 0, (params[0], params[1]))
+            self.one_qubit_operation(qc, 1, (params[2], params[3]))
+            qc.cx(0, 1)
+            self.one_qubit_operation(qc, 0, (params[4], params[5]), reverse=True)
+            self.one_qubit_operation(qc, 1, (params[6], params[7]), reverse=True)
+
+            # Attach the ansatz behind the initial state circuit
+            qc = self.initial_state.compose(qc)
+        elif self.style == 'uccsd':
+            num_spatial_orbitals = self.additional_info['num_spatial_orbitals']
+            num_particles = self.additional_info['num_particles']
+            qubit_mapper = self.additional_info['qubit_mapper']
+            initial_state = self.additional_info['initial_state']
+            qc = UCCSD(
+                num_spatial_orbitals=num_spatial_orbitals,
+                num_particles=num_particles,
+                qubit_mapper=qubit_mapper,
+                initial_state=initial_state,
+                reps=3,
+            )
+            params = qc.parameters
+            '''
+            import matplotlib.pyplot as plt
+            qc = qc.decompose().decompose()
+            circuit_drawer(qc, output='mpl')
+            plt.show()
+            raise ValueError
+            '''
 
         return qc, params
 
 
     def basis_rotation(self, pauli_op, qubit_position):
-        if pauli_op.upper == 'X':
+        # 버그 4 수정: upper는 메서드이므로 () 호출 필요
+        if pauli_op.upper() == 'X':
             self.circuit.h(qubit_position)
-        elif pauli_op.upper == 'Y':
+        elif pauli_op.upper() == 'Y':
             self.circuit.sdg(qubit_position)
             self.circuit.h(qubit_position)
 
@@ -84,30 +120,29 @@ class PeruzzoVQE:
         self.count += 1
         self.counts.append(self.count)
 
-        pm = generate_preset_pass_manager(backend=self.backend, optimization_level=0)
-        isa_ansatz = pm.run(self.ansatz[0])
-        isa_observable = self.hamiltonian.apply_layout(isa_ansatz.layout)
-
-        estimator = Estimator(mode=self.backend)
-        estimator.options.default_shots = self.shots
-
-        pub = (isa_ansatz, isa_observable, [params_values])
-        job = estimator.run([pub])
+        # 버그 1 수정: __post_init__에서 미리 컴파일한 객체 재사용
+        pub = (self.isa_ansatz, self.isa_observable, [params_values])
+        job = self.estimator.run([pub])
         result = job.result()
         energy = result[0].data.evs[0]
         self.energy_values.append(float(energy))
         self.parameters.append(list(params_values))
-        print(f'current count/energy: {self.count, energy}')
+        self.num_generate.append(4)
+        self.num_measure.append(self.shots)
+        #print(f'current count/energy: {self.count, energy}')
 
-        substituted_qc = self.ansatz[0].assign_parameters(params_values)
+        substituted_qc = self.ansatz_circ[0].assign_parameters(params_values)
         generated_state = Statevector.from_circuit(substituted_qc)
         self.fidelity.append(float(abs(np.vdot(generated_state, self.ground_state))**2))
 
         return energy
 
 
-    def draw_circuit(self, filename='C:\\Users\\gwang\\OneDrive\\바탕 화면\\자료\\일회용(쓰고버릴거)\\circuit.png'):
-        circuit_drawer(self.circuit, output='mpl', filename=filename)
+    def draw_circuit(self, filename='/home/kwangil/figures/circuit.png'):
+        import matplotlib.pyplot as plt
+        circuit_drawer(self.ansatz_circ[0].decompose().decompose(), output='mpl', filename=filename)
+        plt.show()
+        raise InterruptedError
 
 
     def hadamard_prime(self, q_circ: QuantumCircuit, qubit_position: int):
@@ -134,18 +169,27 @@ class PeruzzoVQE:
 
 
     @reset
-    def optimize(self, params_values):
+    def optimize(self, params_values, check=None, method='Nelder-Mead'):
         def monitoring_callback(input):
             print('called')
             self.iterated_parameters.append(list(input))
 
+        # Check
+        if check is not None:
+            qc, _ = self.ansatz()
+            substituted_qc = qc.assign_parameters(params_values)
+            generated_state = Statevector.from_circuit(substituted_qc).data
+            # Fidelity between Hartree-Fock state and the generated state
+            if abs(np.vdot(generated_state, check) ** 2 - 1) > 1e-10:
+                raise ValueError("Please check whether the circuit generates the desired state.")
+
         res = minimize(
             self.cost_function,
             params_values,
-            method='nelder-mead',
+            method=method,
             tol=1e-10,
             callback=monitoring_callback,
-            options={'maxfev': 400, 'disp': True} # fev: function evaluation
+            options={'maxfev': self.n_iteration, 'disp': True} # fev: function evaluation
         )
         print('======================')
         print(res.fun)
@@ -154,7 +198,9 @@ class PeruzzoVQE:
             'parameters': self.parameters,
             'iterated_parameters': self.iterated_parameters,
             'fidelity': self.fidelity,
-            'counts': self.counts
+            'counts': self.counts,
+            'num_generate': self.num_generate,
+            'num_measure': self.num_measure,
         }
         return data_dict
 
@@ -186,15 +232,14 @@ class IQPE_VQE:
 
     def __post_init__(self):
         self.backend = AerSimulator()
-        # Aer EstimatorV2는 from_backend로 backend를 물릴 수 있음
-        self.estimator = Estimator(
-            mode=self.backend
-        )
+        self.estimator = Estimator(mode=self.backend)
         self.n_qubit = len(self.hamiltonian.paulis[0])
         self.dim = 2 ** self.n_qubit
         self.S = int(np.ceil(np.sqrt(self.n_particle)))
-
         self.n_params = 10
+
+        # 버그 7 수정: 매 cost_function 호출마다 변환하지 않도록 미리 계산
+        self.hamiltonian_matrix = self.hamiltonian.to_matrix()
 
         self.energy_values = []
         self.parameters = []
@@ -255,7 +300,8 @@ class IQPE_VQE:
 
         psi = self.ansatz_state(params_values)
         print(f'state: {psi}')
-        unitary = expm(-1j * self.hamiltonian.to_matrix() * t)
+        # 버그 7 수정: 미리 계산해둔 행렬 사용
+        unitary = expm(-1j * self.hamiltonian_matrix * t)
         expectation_value = np.vdot(psi, unitary @ psi)
 
         # 1. Purity P = 0.5 * (1 + |<e^{-iHt}>|^2) (not sure about the equation)
@@ -278,11 +324,11 @@ class IQPE_VQE:
         best_params = None
         min_f_obj = float('inf')
 
+        # 버그 6 수정: 이전 step의 best_subset과 비교하려면 루프 밖에서 초기화
+        prev_best_subset = None
+
         for step in range(self.n_step):
             results = []
-            #####
-            list_history = []
-            #####
             for i in range(self.n_particle):
                 f_val, energy_est, purity = self.cost_function(particles[i])
                 print(f'particle: {particles[i]}')
@@ -294,11 +340,11 @@ class IQPE_VQE:
             best_indices = [r[3] for r in results[:self.S]]
             best_subset = particles[best_indices]
 
-            #####
-            print(list_history == best_subset)
-            list_history = best_subset
+            # 버그 6 수정: 이전 step의 best_subset과 비교
+            if prev_best_subset is not None:
+                print(np.allclose(prev_best_subset, best_subset))
+            prev_best_subset = best_subset.copy()
             print('++++++++++++++++++++++++++')
-            #####
 
             current_best_f = results[0][0]
             history.append(current_best_f)
@@ -309,23 +355,15 @@ class IQPE_VQE:
 
             # 가우시안 분포 업데이트 (Mean & Std)
             mu = np.mean(best_subset, axis=0)
-            sigma = np.std(best_subset, axis=0) #+ 1e-6
+            # 버그 8 수정: sigma=0 방지를 위한 floor 복원
+            sigma = np.std(best_subset, axis=0) + 1e-6
             print(f'parameters: mu={mu},\nsigma={sigma}')
 
             # 새로운 입자 생성 (N-S개)
             new_particles = np.random.normal(mu, sigma,
                                              (self.n_particle - self.S, self.n_params))
-            print(particles == np.vstack([best_subset, new_particles]))
             particles = np.vstack((best_subset, new_particles))
 
             if step % 3 == 0:
                 print(f"Step {step}: Best F_obj = {current_best_f:.4f}, Purity = {results[0][2]:.4f}")
         return best_params, history
-
-
-def save_data(worksheet, data):
-    if type(data[0]) == float:
-        worksheet.append(data)
-    else:
-        for i in range(len(data)):
-            worksheet.append(data[i])

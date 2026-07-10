@@ -1,6 +1,6 @@
 import numpy as np
 from scipy.special import ive
-from object import GeneratedMatrix, GeneratedVector
+from object import Matrix, Vector
 
 
 def a_d(kappa, dim):
@@ -17,12 +17,13 @@ def a_d(kappa, dim):
     return ive(dim/2, kappa) / ive(dim/2-1, kappa)
 
 
-def expectation(matrix: GeneratedMatrix, vectors: GeneratedVector, quantum: bool=False) -> np.ndarray:
-    matrix, vectors = matrix.to_array(), vectors.cover().to_array()
-    return np.array([np.dot(np.conjugate(vectors[i]), np.dot(matrix, vectors[i])).real for i in range(len(vectors))])
+def expectation(matrix: Matrix, vectors: Vector, quantum: bool=False) -> np.ndarray:
+    matrix, vectors = matrix.to_array(), vectors.to_array()
+    return np.array([np.dot(np.conjugate(vectors[i]), np.dot(matrix, vectors[i])).real \
+                     for i in range(len(vectors))])
 
 
-def success_prob(matrix: GeneratedMatrix, vectors: GeneratedVector, approx: bool=False):
+def success_prob(matrix: Matrix, vectors: Vector, approx: bool=False):
     expectation_list = expectation(matrix, vectors)
     if approx and len(vectors.to_list()) == 1:
         trials = np.random.rand(100)
